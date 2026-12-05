@@ -204,3 +204,49 @@ def test_threads_attachments_play_after_their_card(settings, tmp_path, monkeypat
     assert any(start >= still.at + 4.5 - .001 for start, _ in ranges)
     assert "Chữ trên ảnh" in subtitles
     assert any(abs(start - still.at) < .002 and 3.4 <= end - start <= 3.501 for start, end in ranges)
+
+
+@needs_ffmpeg
+def test_light_card_reactions_share_the_narration_clock(settings, tmp_path, monkeypatch):
+    from purffle_shorts import pipeline
+    from purffle_shorts.render import extract_frame
+    from purffle_shorts.threads import screen_for_layout
+
+    sticker = Image.new("RGBA", (40, 40))
+    sticker.paste("red", (10, 10, 30, 30))
+    sticker.save(tmp_path / "sticker.png")
+    ffmpeg.run(["-f", "lavfi", "-i", "color=green:s=360x640:r=24:d=1",
+                "-c:v", "libx264", str(tmp_path / "background.mp4")])
+    settings = settings.with_overrides(offline=True, tts_engine="silent", resolution=(360, 640),
+                                       background_video=str(tmp_path / "background.mp4"), music_volume=0, fps=24)
+    raw = thread_script(settings).to_dict()
+    raw["threads_layout"] = "light"
+    raw["scenes"][0]["thread"]["reactions"] = [
+        {"kind": "image", "src": "sticker.png", "start": .4, "duration": .5},
+        {"kind": "image", "src": "sticker.png", "start": 1.2, "duration": 90},
+    ]
+    path = tmp_path / "script.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    screen = screen_for_layout(settings, Path(settings.caption_font), "light")
+    pages = screen.pages(thread_script(settings).scenes)
+    assert all(screen.render(p).getbbox()[1] + screen.y == round(.27 * 640) for p in pages)
+    capture = {}
+    render = pipeline.render_video
+
+    def record(*args, **kwargs):
+        capture["total"], capture["reactions"] = args[4], args[5].reactions
+        return render(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "render_video", record)
+    result = Studio(settings).make(script_file=path, upload=False)
+    assert result.ok, result.error
+    first, second = capture["reactions"]
+    assert first.start == .4 and second.end < capture["total"]
+    assert abs(ffmpeg.duration(result.video) - capture["total"]) < .1
+
+    for at, red in ((.15, False), (.65, True), (1.05, False), (1.4, True), (second.end+.15, False)):
+        with Image.open(extract_frame(result.video, at, tmp_path / "frame.png")) as frame:
+            r, g, b = frame.getpixel((180, 515))[:3]
+            assert (r > 180 and g < 50) == red
+            assert frame.getpixel((88, 515))[1] > 80  # transparent edge shows the background
+            assert min(frame.getpixel((190, screen.y+4))[:3]) > 225

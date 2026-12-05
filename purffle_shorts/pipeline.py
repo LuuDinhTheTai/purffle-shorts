@@ -451,9 +451,10 @@ class Studio:
             threads_plan = None
             inserts = []
             if threads:
-                from .threads import ThreadsScreen, attachment_captions, prepare_attachments, resolve_threads_font
+                from .threads import (attachment_captions, prepare_attachments, prepare_reactions,
+                                      resolve_threads_font, screen_for_layout)
                 font = resolve_threads_font(s)
-                screen = ThreadsScreen(s, font)
+                screen = screen_for_layout(s, font, script.threads_layout)
                 starts = speech.line_starts or [tm.start for tm in timeline]
                 def speak_attachment(text, scene, dest):
                     narration = replace(script, scenes=[replace(scene, narration=text)])
@@ -469,6 +470,9 @@ class Studio:
                                   contact=script.speaker_name("A"), card=card, card_until=card_until,
                                   emphasis={k for sc in script.scenes for k in sc.emphasis}, emoji=emoji,
                                   threads=threads_plan)
+
+            if threads:
+                plan.reactions = prepare_reactions(script.scenes, starts, total, work / "reactions")
 
             self._step("render", f"{s.width}x{s.height}")
             video = folder / ("short.mp4" if s.vertical else "video.mp4")

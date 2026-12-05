@@ -13,7 +13,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageOps
 
 from . import ffmpeg
-from .overlays import _wrap, load_font
+from .overlays import Reaction, _wrap, load_font
 from .render import MediaInsert
 from .timing import caption_chunks
 from .utils import download
@@ -78,6 +78,40 @@ def prepare_attachments(scenes, starts, total, fps, work, screen, speak):
             fit_size = screen.media_card(width, height, frame_path)
             inserts.append(MediaInsert(at, duration, path, kind, frame_path, fit_size, screen.center_y, has_audio, narration))
     return inserts
+
+
+def prepare_reactions(scenes, starts, total, work):
+    """Place reactions on the narration clock. They never extend a scene."""
+    reactions = []
+    for index, scene in enumerate(scenes):
+        cues = scene.thread.get("reactions", [])
+        if not isinstance(cues, list):
+            raise ValueError(f"Scene {index + 1}: thread.reactions must be a list")
+        start = starts[index] if index else 0.0
+        end = starts[index + 1] if index + 1 < len(starts) else total
+        for number, cue in enumerate(cues, 1):
+            label = f"Scene {index + 1}, reaction {number}"
+            if not isinstance(cue, dict) or cue.get("kind") not in ("image", "video"):
+                raise ValueError(f"{label}: expected an image or video")
+            offset, duration = cue.get("start", 0), cue.get("duration")
+            if not all(type(v) in (int, float) and math.isfinite(v) for v in (offset, duration)):
+                raise ValueError(f"{label}: expected finite start and duration in seconds")
+            if offset < 0 or duration <= 0:
+                raise ValueError(f"{label}: start must be nonnegative and duration positive")
+            src = cue.get("src")
+            if not isinstance(src, str) or not src.strip():
+                raise ValueError(f"{label}: expected a media source")
+            if start + offset >= end:
+                continue
+            if src.startswith(("https://", "http://")):
+                work.mkdir(parents=True, exist_ok=True)
+                path = download(src, work / f"reaction-{index}-{number}")
+            else:
+                path = Path(src).expanduser().resolve()
+            if not path.is_file():
+                raise ValueError(f"{label}: media file does not exist: {path}")
+            reactions.append(Reaction(path, cue["kind"], start + offset, min(end, start + offset + duration)))
+    return reactions
 
 
 def attachment_captions(words, inserts, max_words, total):
@@ -171,6 +205,10 @@ class ThreadPage:
 
 
 class ThreadsScreen:
+    action_color = "#C7C7C7"
+    ink = "#F3F5F7"
+    light = False
+
     def __init__(self, settings, font_path: Path | None):
         self.s = settings
         self.fp = str(font_path) if font_path else None
@@ -242,6 +280,9 @@ class ThreadsScreen:
             draw.line((cx-arm, cy, cx+arm, cy), fill="#000000", width=stroke)
             draw.line((cx, cy-arm, cx, cy+arm), fill="#000000", width=stroke)
 
+    def _identity(self, draw, page, av_y, bottom, comment):
+        self._avatar(draw, self.pad, av_y, follow=not comment)
+
     def _header(self, draw, page, y, muted):
         x = self.pad + self.avatar + self.avatar_gap
         right = self.width - self.pad - round(self.size * 1.7)
@@ -249,12 +290,13 @@ class ThreadsScreen:
         verified = page.meta.get("verified") is True
         gap = self.size * .36
         badge = self.size * .78 if verified else 0
-        name_width = round(self.size * 4.8)
-        name_height = round(self.size * .76)
-        top = round(y - name_height / 2)
-        draw.rounded_rectangle((x, top, x+name_width-1, top+name_height-1),
-                               radius=max(1, round(self.size * .12)), fill="#3C4046")
-        x += name_width
+        if self.light:
+            author = self._ellipsize(str(page.meta.get("author") or ""), self.font,
+                                     max(0, right-x-badge-gap-min(self.font.getlength(label), self.width*.24)))
+            draw.text((x, y), author, font=self.font, anchor="lm", fill=self.ink)
+            x += self.font.getlength(author)
+        else:
+            x += self._masked_name(draw, x, y)
         if verified:
             r = self.size*.24
             cx = x + gap + r
@@ -269,6 +311,14 @@ class ThreadsScreen:
             r = max(1, self.size*.1)
             draw.ellipse((cx-r, y-r, cx+r, y+r), fill=muted)
 
+    def _masked_name(self, draw, x, y):
+        width = round(self.size * 4.8)
+        height = round(self.size * .76)
+        top = round(y - height / 2)
+        draw.rounded_rectangle((x, top, x+width-1, top+height-1),
+                               radius=max(1, round(self.size * .12)), fill="#3C4046")
+        return width
+
     @staticmethod
     def _ellipsize(text, font, width):
         if font.getlength(text) <= width:
@@ -280,7 +330,7 @@ class ThreadsScreen:
         return text+"…"
 
     def _actions(self, draw, page, x, y):
-        color = "#C7C7C7"
+        color = self.action_color
         gap = self.size * 1.25
         count_gap = self.size * .32
         available = self.width - self.pad - x
@@ -323,13 +373,13 @@ class ThreadsScreen:
         card_h = self.card_height(page)
         img = Image.new("RGBA", (self.width, self.height))
         d = ImageDraw.Draw(img)
-        top = (self.height - card_h) // 2
+        top = 0 if self.light else (self.height - card_h) // 2
         bottom = top + card_h - 1
-        ink, muted = "#F3F5F7", "#777777"
+        ink, muted = self.ink, "#777777"
         bounds = (0, top, self.width-1, bottom)
         self._draw_card_background(d, bounds)
         av_y = top + self.pad
-        self._avatar(d, self.pad, av_y, follow=not comment)
+        self._identity(d, page, av_y, bottom, comment)
         header_y = av_y + (self.line_h/2 if comment else self.avatar/2)
         self._header(d, page, header_y, muted)
         x = self._text_left(comment)
@@ -363,3 +413,48 @@ class ThreadsScreen:
         dest = work / "threads.ffconcat"
         dest.write_text("\n".join(lines)+"\n", encoding="utf-8")
         return dest
+
+
+class LightThreadsScreen(ThreadsScreen):
+    light = True
+    ink = "#161616"
+    action_color = "#363636"
+
+    def __init__(self, settings, font_path):
+        super().__init__(settings, font_path)
+        self.width = round(settings.width * .8 / 2) * 2
+        self.x = (settings.width - self.width) // 2
+        self.y = round(settings.height * .27)
+        self.height = round(settings.height * .36)
+        self.center_y = self.y + self.height // 2
+        self.pad = max(4, round(self.size * .85))
+        self.radius = max(3, round(self.size * .8))
+        self.footer_h = self.actions_gap + self.icon_size + self.pad
+        self.max_lines = self._max_lines(False)
+
+    def _identity(self, d, page, av_y, bottom, comment):
+        author = str(page.meta.get("author") or "?")
+        colors = ("#275D72", "#90523B", "#566D42", "#735691", "#386D69")
+        color = colors[sum(map(ord, author)) % len(colors)]
+        cx = self.pad + self.avatar / 2
+        d.ellipse((self.pad, av_y, self.pad+self.avatar-1, av_y+self.avatar-1), fill=color)
+        d.text((cx, av_y+self.avatar/2), author[:1].upper(), font=self.font, anchor="mm", fill="white")
+        if comment:
+            r = max(3, self.avatar // 5)
+            px, py = self.pad+self.avatar-r, av_y+self.avatar-r
+            d.ellipse((px-r, py-r, px+r, py+r), fill=self.ink, outline="white")
+            d.line((px-r//2, py, px+r//2, py), fill="white")
+            d.line((px, py-r//2, px, py+r//2), fill="white")
+            d.line((cx, av_y+self.avatar+3, cx, bottom-self.pad), fill="#DDDDDD", width=max(1, self.size//10))
+
+    def _draw_card_background(self, draw, bounds):
+        draw.rounded_rectangle(bounds, radius=self.radius, fill="white",
+                               outline=self.ink, width=max(1, round(self.size * .12)))
+
+
+def screen_for_layout(settings, font, layout):
+    if layout == "light":
+        return LightThreadsScreen(settings, font)
+    if layout == "classic":
+        return ThreadsScreen(settings, font)
+    raise ValueError(f"Unknown threads_layout: {layout!r}")

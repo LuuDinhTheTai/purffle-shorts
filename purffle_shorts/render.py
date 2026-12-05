@@ -381,6 +381,20 @@ def compose(settings: Settings, segments: list[Path], lengths: list[float], voic
         nonlocal inputs
         inputs += ["-framerate", str(F), "-loop", "1", "-t", f"{max(seconds, 1.0 / F):.3f}", "-i", str(png.resolve())]
 
+    for number, reaction in enumerate(plan.reactions):
+        duration = reaction.end - reaction.start
+        if reaction.kind == "image":
+            still(reaction.path, duration)
+        else:
+            inputs += ["-stream_loop", "-1", "-t", f"{duration:.6f}", "-i", str(reaction.path)]
+        width, height = int(W * .66), int(H * .33)
+        name = f"reaction{number}"
+        f.append(f"[{idx}:v]fps={F},scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                 f"setsar=1,format=yuva420p,setpts=PTS-STARTPTS+{reaction.start:.6f}/TB[{name}]")
+        overlay(name, f"x=(W-w)/2:y=H*0.64+(H*0.33-h)/2:eof_action=pass:"
+                f"enable='gte(t,{reaction.start:.6f})*lt(t,{reaction.end:.6f})'", f"v{name}")
+        idx += 1
+
     if plan.threads:
         playlist, cx, cy = plan.threads
         inputs += ["-f", "concat", "-safe", "0", "-i", str(playlist.resolve())]

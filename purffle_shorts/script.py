@@ -153,6 +153,8 @@ class Script:
     review: list[str] = field(default_factory=list)  # what the Script Doctor found
     rubric: dict[str, int] = field(default_factory=dict)  # the sub-scores behind ``score`` (0-10 each)
 
+    threads_layout: str = "classic"
+
     @property
     def narration(self) -> str:
         return " ".join(s.narration for s in self.scenes)
@@ -403,6 +405,7 @@ def normalize(data: dict, subject: str, style: str, language: str) -> Script:
         tags=tags,
         category=category,
         style=style,
+        threads_layout=data.get("threads_layout", "classic") if style == "threads" else "classic",
         language=language,
         cast=cast,
         score=int(score) if isinstance(score, (int, float)) else None,
@@ -723,8 +726,10 @@ def load_script(path: str | Path, settings: Settings) -> Script:
     if script.style == "threads":
         base = Path(path).resolve().parent
         for scene in script.scenes:
-            media = scene.thread.get("media")
-            if isinstance(media, list):
+            for key in ("media", "reactions"):
+                media = scene.thread.get(key)
+                if not isinstance(media, list):
+                    continue
                 for item in media:
                     src = item.get("src") if isinstance(item, dict) else None
                     if isinstance(src, str) and src.strip() and not src.startswith(("http://", "https://")):

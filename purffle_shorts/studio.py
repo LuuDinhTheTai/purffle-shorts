@@ -623,7 +623,7 @@ def _handler(app: StudioServer, bound_host: str, password: str | None = None):
                 from PIL import Image
 
                 from .script import script_from_data
-                from .threads import ThreadsScreen, resolve_threads_font
+                from .threads import resolve_threads_font, screen_for_layout
                 try:
                     settings = app.overrides(body)
                     raw = body.get("script")
@@ -635,7 +635,7 @@ def _handler(app: StudioServer, bound_host: str, password: str | None = None):
                     script = script_from_data(dict(raw, style="threads"), settings)
                     settings = replace(settings, language=script.language)
                     font = resolve_threads_font(settings)
-                    screen = ThreadsScreen(settings, font)
+                    screen = screen_for_layout(settings, font, script.threads_layout)
                     pages = screen.pages(script.scenes, script.cast)
                     index = max(0, min(len(pages)-1, int(body.get("page") or 0)))
                     canvas = Image.new("RGBA", settings.resolution)
