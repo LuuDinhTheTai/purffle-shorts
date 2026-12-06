@@ -250,3 +250,52 @@ def test_light_card_reactions_share_the_narration_clock(settings, tmp_path, monk
             assert (r > 180 and g < 50) == red
             assert frame.getpixel((88, 515))[1] > 80  # transparent edge shows the background
             assert min(frame.getpixel((190, screen.y+4))[:3]) > 225
+
+
+def test_stacked_cards_pin_the_parent_and_keep_the_configured_voice(settings):
+    from purffle_shorts.threads import screen_for_layout
+
+    raw = thread_script(settings).to_dict()
+    raw["threads_layout"] = "stacked"
+    raw["scenes"][1]["speaker"] = "B"
+    raw["scenes"].extend([
+        {"narration": "Một câu trả lời. " * 80, "thread": {"reply_to_previous": True}},
+        {"narration": "Một bình luận mới."},
+    ])
+    script = script_from_data(raw, settings)
+    assert script.scenes[1].speaker == "B"
+    screen = screen_for_layout(settings, Path(settings.caption_font), "stacked")
+    pages = screen.pages(script.scenes)
+    post, question = pages[:2]
+    assert post.parent is None and question.parent is post
+    answers = [page for page in pages if page.scene == 2]
+    assert len(answers) > 1 and all(page.parent is question for page in answers)
+    assert pages[-1].parent is post
+    box = (0, 0, screen.width, screen.card_height(post))
+    original = screen.render(post)
+    with_reply = screen.render(question)
+    assert original.crop(box).tobytes() == with_reply.crop(box).tobytes()
+    assert original.getbbox()[3] + screen.gap < with_reply.getbbox()[3]
+
+
+def test_stacked_photos_stay_with_their_post_and_photo_replies_take_focus(settings, tmp_path):
+    from purffle_shorts.threads import prepare_attachments, screen_for_layout
+
+    photo = tmp_path / "source.png"
+    Image.new("RGB", (120, 80), "red").save(photo)
+    script = thread_script(settings)
+    post, reply = script.scenes
+    item = {"kind": "image", "src": str(photo)}
+    post.thread["media"] = [item]
+    screen = screen_for_layout(settings, Path(settings.caption_font), "stacked")
+    assert not prepare_attachments(script.scenes, [0, 1], 2, 30, tmp_path, screen, None)
+    pages = screen.pages(script.scenes)
+    image = screen.render(pages[0])
+    pixel = (screen.width // 2, screen.card_height(pages[0]) - screen.footer_h + screen.photo_height // 2)
+    assert image.getpixel(pixel)[:3] == (255, 0, 0)
+    assert screen.render(pages[1]).getpixel(pixel) == image.getpixel(pixel)
+    reply.thread["media"] = [item, item]
+    screen = screen_for_layout(settings, Path(settings.caption_font), "stacked")
+    assert not prepare_attachments(script.scenes, [0, 1], 2, 30, tmp_path, screen, None)
+    reply_page = screen.pages(script.scenes)[1]
+    assert screen.render(reply_page).getbbox()[3] == screen.card_height(reply_page) + screen.photo_height

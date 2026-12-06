@@ -64,3 +64,19 @@ The CLI resolves local paths relative to the script file. Studio accepts media
 URLs or paths accessible to its server. Its card preview shows the typography
 and layout. Render to see reaction timing against the gameplay. For the sample
 look, select a continuous full-frame background and turn off the progress bar.
+
+## Pinned post and reply
+
+Choose **White · pinned post and reply** in Studio, or set `"threads_layout": "stacked"`.
+The latest post stays on top while each spoken comment replaces the lower card.
+To show a question above its answer, place them consecutively and set
+`"reply_to_previous": true` in the answer's `thread` object. For a paginated parent,
+the last page stays visible. Scene-level `speaker` values A and B select the
+two configured voices. The preset uses a plum grid when no background video
+is selected, leaves the progress bar off, and supports the existing media and reaction cues.
+
+One or two untimed images in a narrated scene's `thread.media` appear inside the
+card. Post photos stay pinned with their post. A photo reply occupies the stage
+by itself. The Studio preview reserves the photo slots and the render fills them
+with the supplied images. Videos, timed or narrated images, larger galleries and
+media-only scenes use the separate attachment timeline.

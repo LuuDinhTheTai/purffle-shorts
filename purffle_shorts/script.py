@@ -326,6 +326,7 @@ def _emphasis(value, narration: str, limit: int = 3) -> list[str]:
 
 def normalize(data: dict, subject: str, style: str, language: str) -> Script:
     multi = style in MULTI_SPEAKER
+    stacked = style == "threads" and data.get("threads_layout") == "stacked"
     raw_scenes = data.get("scenes") or []
     scenes: list[Scene] = []
     for s in raw_scenes:
@@ -338,7 +339,7 @@ def normalize(data: dict, subject: str, style: str, language: str) -> Script:
         query = _clean_tag(s.get("search_query") or "") or subject
         scenes.append(Scene(narration=narration, search_query=truncate_words(query, 60),
                             image_prompt=str(s.get("image_prompt") or query).strip(),
-                            speaker=_speaker(s.get("speaker")) if multi else "A",
+                            speaker=_speaker(s.get("speaker")) if multi or stacked else "A",
                             emphasis=_emphasis(s.get("emphasis"), narration), emoji=one_emoji(s.get("emoji")),
                             thread=thread))
     if not scenes:

@@ -407,6 +407,14 @@ class Studio:
                          background.extra.get("start", 0))
 
             self._step("footage", f"{len(timeline)} scenes, {len(shots)} shots")
+            stacked = threads and script.threads_layout == "stacked"
+            if stacked and background is None:
+                from .threads import threads_grid
+                grid = work / "threads-grid.png"
+                threads_grid(s.resolution).save(grid)
+                background = MediaItem("generated", "threads-grid", "image", path=grid)
+            if stacked:
+                s = replace(s, progress_bar=False)
             if background is not None and not split:
                 # The whole Short plays over one continuous stretch of the background video.
                 shots, joins, media, credits = [SceneTiming(0, 0.0, total)], [], [background], set()

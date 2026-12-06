@@ -30,6 +30,7 @@ def prepare_attachments(scenes, starts, total, fps, work, screen, speak):
             raise ValueError(f"Scene {index + 1}: thread.media must be a list")
         # Cut on a video frame just before the next line of speech.
         at = math.floor(starts[index+1] * fps) / fps if index+1 < len(starts) else total
+        inline = bool(scene.narration) and isinstance(screen, StackedThreadsScreen) and screen.photo_count(scene.thread) > 0
         for number, attachment in enumerate(attachments, 1):
             label = f"Scene {index + 1}, attachment {number}"
             kind = attachment.get("kind") if isinstance(attachment, dict) else None
@@ -47,6 +48,11 @@ def prepare_attachments(scenes, starts, total, fps, work, screen, speak):
             if kind == "image":
                 with Image.open(path) as image:
                     rgba = ImageOps.exif_transpose(image).convert("RGBA")
+                    if inline:
+                        # Give the page renderer a bounded copy; never crop a source photo.
+                        rgba.thumbnail((screen.width, screen.photo_height), Image.Resampling.LANCZOS)
+                        screen.photos.setdefault(index, []).append(rgba)
+                        continue
                     rgb = Image.new("RGB", rgba.size)
                     rgb.paste(rgba, mask=rgba.getchannel("A"))
                     path = dest.with_suffix(".png")
@@ -202,6 +208,8 @@ class ThreadPage:
     scene: int
     part: int = 1
     parts: int = 1
+    parent: ThreadPage | None = None
+    photo_count: int = 0
 
 
 class ThreadsScreen:
@@ -452,7 +460,120 @@ class LightThreadsScreen(ThreadsScreen):
                                outline=self.ink, width=max(1, round(self.size * .12)))
 
 
+def threads_grid(size):
+    """A quiet plum grid behind the cards, shared with the Studio preview."""
+    width, height = size
+    bg = Image.new("RGB", size)
+    draw = ImageDraw.Draw(bg)
+    spacing = max(12, round(width / 3))
+    for y in range(height):
+        glow = (y / max(1, height - 1)) ** 2
+        color = (round(22 + 22 * glow), round(16 - glow), round(25 + 28 * glow))
+        draw.line((0, y, width, y), fill=color)
+    line = max(1, round(min(size) / 450))
+    minor = max(3, spacing // 4)
+    for x in range(minor // 2, width, minor):
+        draw.line((x, 0, x, height), fill="#241b2a")
+    for y in range(minor // 2, height, minor):
+        draw.line((0, y, width, y), fill="#291c2d")
+    for x in range(minor // 2, width, spacing):
+        draw.line((x, 0, x, height), fill="#302039", width=line)
+    for y in range(minor // 2, height, spacing):
+        draw.line((0, y, width, y), fill="#33203e", width=line)
+    return bg
+
+
+class StackedThreadsScreen(LightThreadsScreen):
+    """Keep a parent above the active comment, with room below for timed reactions."""
+
+    def __init__(self, settings, font_path):
+        super().__init__(settings, font_path)
+        self.width = round(settings.width * .77 / 2) * 2
+        self.x = (settings.width - self.width) // 2
+        self.y = round(settings.height * .23)
+        self.gap = max(2, round(settings.height * .009))
+        self.height = round(settings.height * .48)
+        self.center_y = self.y + self.height // 2
+        self.photos = {}
+        self.photo_height = max(2, round(settings.height * .24))
+        self.radius = max(2, self.size // 4)
+        self.max_lines = self._max_lines(False)
+
+    def _max_lines(self, comment):
+        limit = int(self.s.height * .20)
+        return max(1, (limit - self._body_top(comment) - self.footer_h) // self.line_h)
+
+    def pages(self, scenes, cast=()):
+        pages = super().pages(scenes, cast)
+        latest_post = None
+        previous = None
+        for page in pages:
+            if scenes[page.scene].narration:
+                page.photo_count = self.photo_count(page.meta)
+            if page.meta["kind"] == "post":
+                latest_post = page
+            elif page.part > 1:
+                page.parent = previous.parent
+            elif page.meta.get("reply_to_previous") is True:
+                page.parent = previous
+            else:
+                page.parent = latest_post
+            previous = page
+        return pages
+
+    @staticmethod
+    def photo_count(meta):
+        media = meta.get("media")
+        if not isinstance(media, list) or len(media) not in (1, 2):
+            return 0
+        if all(isinstance(item, dict) and item.get("kind") == "image"
+               and item.get("duration") is None and item.get("narration", "") == "" for item in media):
+            return len(media)
+        return 0
+
+    def _card_with_photos(self, page, photo_height):
+        count = page.photo_count
+        height = self.card_height(page)
+        card = super().render(page).crop((0, 0, self.width, height))
+        if not count:
+            return card
+        # Insert the gallery between the post text and its action row.
+        top = height - self.footer_h
+        expanded = Image.new("RGBA", (self.width, height + photo_height))
+        draw = ImageDraw.Draw(expanded)
+        self._draw_card_background(draw, (0, 0, self.width - 1, expanded.height - 1))
+        expanded.alpha_composite(card.crop((0, 0, self.width, top)))
+        expanded.alpha_composite(card.crop((0, top, self.width, height)), (0, top + photo_height))
+        left = self._text_left(page.meta["kind"] == "comment")
+        cell = max(1, (self.width - left - self.pad - (count - 1) * self.gap) // count)
+        for i in range(count):
+            x = left + i * (cell + self.gap)
+            if page.scene in self.photos:
+                photo = ImageOps.contain(self.photos[page.scene][i], (cell, photo_height), Image.Resampling.LANCZOS)
+                expanded.alpha_composite(photo, (x + (cell - photo.width) // 2, top + (photo_height - photo.height) // 2))
+            else:
+                # Studio previews geometry without fetching user-supplied media URLs.
+                draw.rectangle((x, top, x + cell - 1, top + photo_height - 1), fill="#ece9ed")
+                draw.text((x + cell // 2, top + photo_height // 2), "Photo", font=self.font, fill="#625d67", anchor="mm")
+        return expanded
+
+    def render(self, page):
+        # Photo replies take the stage on their own. Text replies retain their parent.
+        cards = [page] if page.photo_count or page.parent is None else [page.parent, page]
+        stack = Image.new("RGBA", (self.width, round(self.s.height * .72)))
+        available = (round(self.s.height * .64) - self.y if page.meta.get("reactions") else stack.height)
+        gallery = max(1, min(self.photo_height, available - sum(self.card_height(p) for p in cards) - self.gap))
+        y = 0
+        for card in cards:
+            image = self._card_with_photos(card, gallery)
+            stack.alpha_composite(image, (0, y))
+            y += image.height + self.gap
+        return stack
+
+
 def screen_for_layout(settings, font, layout):
+    if layout == "stacked":
+        return StackedThreadsScreen(settings, font)
     if layout == "light":
         return LightThreadsScreen(settings, font)
     if layout == "classic":
