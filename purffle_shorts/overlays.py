@@ -17,7 +17,7 @@ import os
 import re
 import shutil
 import threading
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, features
@@ -917,6 +917,14 @@ def emoji_pops(settings: Settings, events: list[tuple[float, float, str]], total
 
 
 # ------------------------------------------------------------------------------------------ plan
+@dataclass(frozen=True)
+class Reaction:
+    path: Path
+    kind: str
+    start: float
+    end: float
+
+
 @dataclass
 class OverlayPlan:
     mode: str                                  # pillow | ass
@@ -934,6 +942,7 @@ class OverlayPlan:
     card: tuple[Path, int, int] | None = None  # (png, x, y) post card for Reddit-style stories
     card_until: float = 0.0
     emoji: tuple[Path, int, int] | None = None  # (ffconcat playlist, x, y) emoji popping up above the captions
+    reactions: list[Reaction] = field(default_factory=list)
 
 
 def build_overlays(settings: Settings, chunks: list[Chunk], total: float, hook_text: str, work: Path, *,

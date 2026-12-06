@@ -204,3 +204,98 @@ def test_threads_attachments_play_after_their_card(settings, tmp_path, monkeypat
     assert any(start >= still.at + 4.5 - .001 for start, _ in ranges)
     assert "Chữ trên ảnh" in subtitles
     assert any(abs(start - still.at) < .002 and 3.4 <= end - start <= 3.501 for start, end in ranges)
+
+
+@needs_ffmpeg
+def test_light_card_reactions_share_the_narration_clock(settings, tmp_path, monkeypatch):
+    from purffle_shorts import pipeline
+    from purffle_shorts.render import extract_frame
+    from purffle_shorts.threads import screen_for_layout
+
+    sticker = Image.new("RGBA", (40, 40))
+    sticker.paste("red", (10, 10, 30, 30))
+    sticker.save(tmp_path / "sticker.png")
+    ffmpeg.run(["-f", "lavfi", "-i", "color=green:s=360x640:r=24:d=1",
+                "-c:v", "libx264", str(tmp_path / "background.mp4")])
+    settings = settings.with_overrides(offline=True, tts_engine="silent", resolution=(360, 640),
+                                       background_video=str(tmp_path / "background.mp4"), music_volume=0, fps=24)
+    raw = thread_script(settings).to_dict()
+    raw["threads_layout"] = "light"
+    raw["scenes"][0]["thread"]["reactions"] = [
+        {"kind": "image", "src": "sticker.png", "start": .4, "duration": .5},
+        {"kind": "image", "src": "sticker.png", "start": 1.2, "duration": 90},
+    ]
+    path = tmp_path / "script.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    screen = screen_for_layout(settings, Path(settings.caption_font), "light")
+    pages = screen.pages(thread_script(settings).scenes)
+    assert all(screen.render(p).getbbox()[1] + screen.y == round(.27 * 640) for p in pages)
+    capture = {}
+    render = pipeline.render_video
+
+    def record(*args, **kwargs):
+        capture["total"], capture["reactions"] = args[4], args[5].reactions
+        return render(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "render_video", record)
+    result = Studio(settings).make(script_file=path, upload=False)
+    assert result.ok, result.error
+    first, second = capture["reactions"]
+    assert first.start == .4 and second.end < capture["total"]
+    assert abs(ffmpeg.duration(result.video) - capture["total"]) < .1
+
+    for at, red in ((.15, False), (.65, True), (1.05, False), (1.4, True), (second.end+.15, False)):
+        with Image.open(extract_frame(result.video, at, tmp_path / "frame.png")) as frame:
+            r, g, b = frame.getpixel((180, 515))[:3]
+            assert (r > 180 and g < 50) == red
+            assert frame.getpixel((88, 515))[1] > 80  # transparent edge shows the background
+            assert min(frame.getpixel((190, screen.y+4))[:3]) > 225
+
+
+def test_stacked_cards_pin_the_parent_and_keep_the_configured_voice(settings):
+    from purffle_shorts.threads import screen_for_layout
+
+    raw = thread_script(settings).to_dict()
+    raw["threads_layout"] = "stacked"
+    raw["scenes"][1]["speaker"] = "B"
+    raw["scenes"].extend([
+        {"narration": "Một câu trả lời. " * 80, "thread": {"reply_to_previous": True}},
+        {"narration": "Một bình luận mới."},
+    ])
+    script = script_from_data(raw, settings)
+    assert script.scenes[1].speaker == "B"
+    screen = screen_for_layout(settings, Path(settings.caption_font), "stacked")
+    pages = screen.pages(script.scenes)
+    post, question = pages[:2]
+    assert post.parent is None and question.parent is post
+    answers = [page for page in pages if page.scene == 2]
+    assert len(answers) > 1 and all(page.parent is question for page in answers)
+    assert pages[-1].parent is post
+    box = (0, 0, screen.width, screen.card_height(post))
+    original = screen.render(post)
+    with_reply = screen.render(question)
+    assert original.crop(box).tobytes() == with_reply.crop(box).tobytes()
+    assert original.getbbox()[3] + screen.gap < with_reply.getbbox()[3]
+
+
+def test_stacked_photos_stay_with_their_post_and_photo_replies_take_focus(settings, tmp_path):
+    from purffle_shorts.threads import prepare_attachments, screen_for_layout
+
+    photo = tmp_path / "source.png"
+    Image.new("RGB", (120, 80), "red").save(photo)
+    script = thread_script(settings)
+    post, reply = script.scenes
+    item = {"kind": "image", "src": str(photo)}
+    post.thread["media"] = [item]
+    screen = screen_for_layout(settings, Path(settings.caption_font), "stacked")
+    assert not prepare_attachments(script.scenes, [0, 1], 2, 30, tmp_path, screen, None)
+    pages = screen.pages(script.scenes)
+    image = screen.render(pages[0])
+    pixel = (screen.width // 2, screen.card_height(pages[0]) - screen.footer_h + screen.photo_height // 2)
+    assert image.getpixel(pixel)[:3] == (255, 0, 0)
+    assert screen.render(pages[1]).getpixel(pixel) == image.getpixel(pixel)
+    reply.thread["media"] = [item, item]
+    screen = screen_for_layout(settings, Path(settings.caption_font), "stacked")
+    assert not prepare_attachments(script.scenes, [0, 1], 2, 30, tmp_path, screen, None)
+    reply_page = screen.pages(script.scenes)[1]
+    assert screen.render(reply_page).getbbox()[3] == screen.card_height(reply_page) + screen.photo_height

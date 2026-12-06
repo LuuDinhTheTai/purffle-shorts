@@ -13,7 +13,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageOps
 
 from . import ffmpeg
-from .overlays import _wrap, load_font
+from .overlays import Reaction, _wrap, load_font
 from .render import MediaInsert
 from .timing import caption_chunks
 from .utils import download
@@ -30,6 +30,7 @@ def prepare_attachments(scenes, starts, total, fps, work, screen, speak):
             raise ValueError(f"Scene {index + 1}: thread.media must be a list")
         # Cut on a video frame just before the next line of speech.
         at = math.floor(starts[index+1] * fps) / fps if index+1 < len(starts) else total
+        inline = bool(scene.narration) and isinstance(screen, StackedThreadsScreen) and screen.photo_count(scene.thread) > 0
         for number, attachment in enumerate(attachments, 1):
             label = f"Scene {index + 1}, attachment {number}"
             kind = attachment.get("kind") if isinstance(attachment, dict) else None
@@ -47,6 +48,11 @@ def prepare_attachments(scenes, starts, total, fps, work, screen, speak):
             if kind == "image":
                 with Image.open(path) as image:
                     rgba = ImageOps.exif_transpose(image).convert("RGBA")
+                    if inline:
+                        # Give the page renderer a bounded copy; never crop a source photo.
+                        rgba.thumbnail((screen.width, screen.photo_height), Image.Resampling.LANCZOS)
+                        screen.photos.setdefault(index, []).append(rgba)
+                        continue
                     rgb = Image.new("RGB", rgba.size)
                     rgb.paste(rgba, mask=rgba.getchannel("A"))
                     path = dest.with_suffix(".png")
@@ -78,6 +84,40 @@ def prepare_attachments(scenes, starts, total, fps, work, screen, speak):
             fit_size = screen.media_card(width, height, frame_path)
             inserts.append(MediaInsert(at, duration, path, kind, frame_path, fit_size, screen.center_y, has_audio, narration))
     return inserts
+
+
+def prepare_reactions(scenes, starts, total, work):
+    """Place reactions on the narration clock. They never extend a scene."""
+    reactions = []
+    for index, scene in enumerate(scenes):
+        cues = scene.thread.get("reactions", [])
+        if not isinstance(cues, list):
+            raise ValueError(f"Scene {index + 1}: thread.reactions must be a list")
+        start = starts[index] if index else 0.0
+        end = starts[index + 1] if index + 1 < len(starts) else total
+        for number, cue in enumerate(cues, 1):
+            label = f"Scene {index + 1}, reaction {number}"
+            if not isinstance(cue, dict) or cue.get("kind") not in ("image", "video"):
+                raise ValueError(f"{label}: expected an image or video")
+            offset, duration = cue.get("start", 0), cue.get("duration")
+            if not all(type(v) in (int, float) and math.isfinite(v) for v in (offset, duration)):
+                raise ValueError(f"{label}: expected finite start and duration in seconds")
+            if offset < 0 or duration <= 0:
+                raise ValueError(f"{label}: start must be nonnegative and duration positive")
+            src = cue.get("src")
+            if not isinstance(src, str) or not src.strip():
+                raise ValueError(f"{label}: expected a media source")
+            if start + offset >= end:
+                continue
+            if src.startswith(("https://", "http://")):
+                work.mkdir(parents=True, exist_ok=True)
+                path = download(src, work / f"reaction-{index}-{number}")
+            else:
+                path = Path(src).expanduser().resolve()
+            if not path.is_file():
+                raise ValueError(f"{label}: media file does not exist: {path}")
+            reactions.append(Reaction(path, cue["kind"], start + offset, min(end, start + offset + duration)))
+    return reactions
 
 
 def attachment_captions(words, inserts, max_words, total):
@@ -168,9 +208,15 @@ class ThreadPage:
     scene: int
     part: int = 1
     parts: int = 1
+    parent: ThreadPage | None = None
+    photo_count: int = 0
 
 
 class ThreadsScreen:
+    action_color = "#C7C7C7"
+    ink = "#F3F5F7"
+    light = False
+
     def __init__(self, settings, font_path: Path | None):
         self.s = settings
         self.fp = str(font_path) if font_path else None
@@ -242,6 +288,9 @@ class ThreadsScreen:
             draw.line((cx-arm, cy, cx+arm, cy), fill="#000000", width=stroke)
             draw.line((cx, cy-arm, cx, cy+arm), fill="#000000", width=stroke)
 
+    def _identity(self, draw, page, av_y, bottom, comment):
+        self._avatar(draw, self.pad, av_y, follow=not comment)
+
     def _header(self, draw, page, y, muted):
         x = self.pad + self.avatar + self.avatar_gap
         right = self.width - self.pad - round(self.size * 1.7)
@@ -249,12 +298,13 @@ class ThreadsScreen:
         verified = page.meta.get("verified") is True
         gap = self.size * .36
         badge = self.size * .78 if verified else 0
-        name_width = round(self.size * 4.8)
-        name_height = round(self.size * .76)
-        top = round(y - name_height / 2)
-        draw.rounded_rectangle((x, top, x+name_width-1, top+name_height-1),
-                               radius=max(1, round(self.size * .12)), fill="#3C4046")
-        x += name_width
+        if self.light:
+            author = self._ellipsize(str(page.meta.get("author") or ""), self.font,
+                                     max(0, right-x-badge-gap-min(self.font.getlength(label), self.width*.24)))
+            draw.text((x, y), author, font=self.font, anchor="lm", fill=self.ink)
+            x += self.font.getlength(author)
+        else:
+            x += self._masked_name(draw, x, y)
         if verified:
             r = self.size*.24
             cx = x + gap + r
@@ -269,6 +319,14 @@ class ThreadsScreen:
             r = max(1, self.size*.1)
             draw.ellipse((cx-r, y-r, cx+r, y+r), fill=muted)
 
+    def _masked_name(self, draw, x, y):
+        width = round(self.size * 4.8)
+        height = round(self.size * .76)
+        top = round(y - height / 2)
+        draw.rounded_rectangle((x, top, x+width-1, top+height-1),
+                               radius=max(1, round(self.size * .12)), fill="#3C4046")
+        return width
+
     @staticmethod
     def _ellipsize(text, font, width):
         if font.getlength(text) <= width:
@@ -280,7 +338,7 @@ class ThreadsScreen:
         return text+"…"
 
     def _actions(self, draw, page, x, y):
-        color = "#C7C7C7"
+        color = self.action_color
         gap = self.size * 1.25
         count_gap = self.size * .32
         available = self.width - self.pad - x
@@ -323,13 +381,13 @@ class ThreadsScreen:
         card_h = self.card_height(page)
         img = Image.new("RGBA", (self.width, self.height))
         d = ImageDraw.Draw(img)
-        top = (self.height - card_h) // 2
+        top = 0 if self.light else (self.height - card_h) // 2
         bottom = top + card_h - 1
-        ink, muted = "#F3F5F7", "#777777"
+        ink, muted = self.ink, "#777777"
         bounds = (0, top, self.width-1, bottom)
         self._draw_card_background(d, bounds)
         av_y = top + self.pad
-        self._avatar(d, self.pad, av_y, follow=not comment)
+        self._identity(d, page, av_y, bottom, comment)
         header_y = av_y + (self.line_h/2 if comment else self.avatar/2)
         self._header(d, page, header_y, muted)
         x = self._text_left(comment)
@@ -363,3 +421,161 @@ class ThreadsScreen:
         dest = work / "threads.ffconcat"
         dest.write_text("\n".join(lines)+"\n", encoding="utf-8")
         return dest
+
+
+class LightThreadsScreen(ThreadsScreen):
+    light = True
+    ink = "#161616"
+    action_color = "#363636"
+
+    def __init__(self, settings, font_path):
+        super().__init__(settings, font_path)
+        self.width = round(settings.width * .8 / 2) * 2
+        self.x = (settings.width - self.width) // 2
+        self.y = round(settings.height * .27)
+        self.height = round(settings.height * .36)
+        self.center_y = self.y + self.height // 2
+        self.pad = max(4, round(self.size * .85))
+        self.radius = max(3, round(self.size * .8))
+        self.footer_h = self.actions_gap + self.icon_size + self.pad
+        self.max_lines = self._max_lines(False)
+
+    def _identity(self, d, page, av_y, bottom, comment):
+        author = str(page.meta.get("author") or "?")
+        colors = ("#275D72", "#90523B", "#566D42", "#735691", "#386D69")
+        color = colors[sum(map(ord, author)) % len(colors)]
+        cx = self.pad + self.avatar / 2
+        d.ellipse((self.pad, av_y, self.pad+self.avatar-1, av_y+self.avatar-1), fill=color)
+        d.text((cx, av_y+self.avatar/2), author[:1].upper(), font=self.font, anchor="mm", fill="white")
+        if comment:
+            r = max(3, self.avatar // 5)
+            px, py = self.pad+self.avatar-r, av_y+self.avatar-r
+            d.ellipse((px-r, py-r, px+r, py+r), fill=self.ink, outline="white")
+            d.line((px-r//2, py, px+r//2, py), fill="white")
+            d.line((px, py-r//2, px, py+r//2), fill="white")
+            d.line((cx, av_y+self.avatar+3, cx, bottom-self.pad), fill="#DDDDDD", width=max(1, self.size//10))
+
+    def _draw_card_background(self, draw, bounds):
+        draw.rounded_rectangle(bounds, radius=self.radius, fill="white",
+                               outline=self.ink, width=max(1, round(self.size * .12)))
+
+
+def threads_grid(size):
+    """A quiet plum grid behind the cards, shared with the Studio preview."""
+    width, height = size
+    bg = Image.new("RGB", size)
+    draw = ImageDraw.Draw(bg)
+    spacing = max(12, round(width / 3))
+    for y in range(height):
+        glow = (y / max(1, height - 1)) ** 2
+        color = (round(22 + 22 * glow), round(16 - glow), round(25 + 28 * glow))
+        draw.line((0, y, width, y), fill=color)
+    line = max(1, round(min(size) / 450))
+    minor = max(3, spacing // 4)
+    for x in range(minor // 2, width, minor):
+        draw.line((x, 0, x, height), fill="#241b2a")
+    for y in range(minor // 2, height, minor):
+        draw.line((0, y, width, y), fill="#291c2d")
+    for x in range(minor // 2, width, spacing):
+        draw.line((x, 0, x, height), fill="#302039", width=line)
+    for y in range(minor // 2, height, spacing):
+        draw.line((0, y, width, y), fill="#33203e", width=line)
+    return bg
+
+
+class StackedThreadsScreen(LightThreadsScreen):
+    """Keep a parent above the active comment, with room below for timed reactions."""
+
+    def __init__(self, settings, font_path):
+        super().__init__(settings, font_path)
+        self.width = round(settings.width * .77 / 2) * 2
+        self.x = (settings.width - self.width) // 2
+        self.y = round(settings.height * .23)
+        self.gap = max(2, round(settings.height * .009))
+        self.height = round(settings.height * .48)
+        self.center_y = self.y + self.height // 2
+        self.photos = {}
+        self.photo_height = max(2, round(settings.height * .24))
+        self.radius = max(2, self.size // 4)
+        self.max_lines = self._max_lines(False)
+
+    def _max_lines(self, comment):
+        limit = int(self.s.height * .20)
+        return max(1, (limit - self._body_top(comment) - self.footer_h) // self.line_h)
+
+    def pages(self, scenes, cast=()):
+        pages = super().pages(scenes, cast)
+        latest_post = None
+        previous = None
+        for page in pages:
+            if scenes[page.scene].narration:
+                page.photo_count = self.photo_count(page.meta)
+            if page.meta["kind"] == "post":
+                latest_post = page
+            elif page.part > 1:
+                page.parent = previous.parent
+            elif page.meta.get("reply_to_previous") is True:
+                page.parent = previous
+            else:
+                page.parent = latest_post
+            previous = page
+        return pages
+
+    @staticmethod
+    def photo_count(meta):
+        media = meta.get("media")
+        if not isinstance(media, list) or len(media) not in (1, 2):
+            return 0
+        if all(isinstance(item, dict) and item.get("kind") == "image"
+               and item.get("duration") is None and item.get("narration", "") == "" for item in media):
+            return len(media)
+        return 0
+
+    def _card_with_photos(self, page, photo_height):
+        count = page.photo_count
+        height = self.card_height(page)
+        card = super().render(page).crop((0, 0, self.width, height))
+        if not count:
+            return card
+        # Insert the gallery between the post text and its action row.
+        top = height - self.footer_h
+        expanded = Image.new("RGBA", (self.width, height + photo_height))
+        draw = ImageDraw.Draw(expanded)
+        self._draw_card_background(draw, (0, 0, self.width - 1, expanded.height - 1))
+        expanded.alpha_composite(card.crop((0, 0, self.width, top)))
+        expanded.alpha_composite(card.crop((0, top, self.width, height)), (0, top + photo_height))
+        left = self._text_left(page.meta["kind"] == "comment")
+        cell = max(1, (self.width - left - self.pad - (count - 1) * self.gap) // count)
+        for i in range(count):
+            x = left + i * (cell + self.gap)
+            if page.scene in self.photos:
+                photo = ImageOps.contain(self.photos[page.scene][i], (cell, photo_height), Image.Resampling.LANCZOS)
+                expanded.alpha_composite(photo, (x + (cell - photo.width) // 2, top + (photo_height - photo.height) // 2))
+            else:
+                # Studio previews geometry without fetching user-supplied media URLs.
+                draw.rectangle((x, top, x + cell - 1, top + photo_height - 1), fill="#ece9ed")
+                draw.text((x + cell // 2, top + photo_height // 2), "Photo", font=self.font, fill="#625d67", anchor="mm")
+        return expanded
+
+    def render(self, page):
+        # Photo replies take the stage on their own. Text replies retain their parent.
+        cards = [page] if page.photo_count or page.parent is None else [page.parent, page]
+        stack = Image.new("RGBA", (self.width, round(self.s.height * .72)))
+        available = (round(self.s.height * .64) - self.y if page.meta.get("reactions") else stack.height)
+        gallery = max(1, min(self.photo_height, available - sum(self.card_height(p) for p in cards) - self.gap))
+        y = 0
+        for card in cards:
+            image = self._card_with_photos(card, gallery)
+            stack.alpha_composite(image, (0, y))
+            y += image.height + self.gap
+        return stack
+
+
+def screen_for_layout(settings, font, layout):
+    if layout == "stacked":
+        return StackedThreadsScreen(settings, font)
+    if layout == "light":
+        return LightThreadsScreen(settings, font)
+    if layout == "classic":
+        return ThreadsScreen(settings, font)
+    raise ValueError(f"Unknown threads_layout: {layout!r}")

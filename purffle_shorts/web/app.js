@@ -598,6 +598,7 @@ function drawEditor() {
     if (threads) refreshThreadPreview();
     return;
   }
+  const stacked = threads && d.threads_layout === "stacked";
   const multi = !threads && (MULTI.has(d.style) || d.scenes.some(s => s.speaker === "B"));
   const total = d.scenes.reduce((n, s) => n + words(s.narration), 0);
   const target = Math.round((f.duration || 40) * 2.6);
@@ -605,6 +606,7 @@ function drawEditor() {
     ${sh("SC", "Script", `<span class="chip">${esc(d.style)}</span><span class="chip">${esc(d.language)}</span><span class="wc" id="wc">${total} words · ~${Math.round(total / 2.6)}s</span><button class="btn ghost sm" id="discard" type="button">${I.trash}Discard</button>`)}
     ${d.score != null ? `<div class="score"><div class="ring" data-p="${d.score}"><b>${d.score}</b></div><div class="grow"><b>Retention score</b>${rubricHtml(d.rubric)}${d.review && d.review.length ? `<ul>${d.review.map(x => `<li>${esc(x)}</li>`).join("")}</ul>` : `<p class="hint">No issues found.</p>`}</div></div>` : ""}
     <div class="field"><label>Title</label><input type="text" data-k="title" value="${esc(d.title)}" maxlength="90"></div>
+    ${threads ? `<div class="field"><label for="threads-layout">Card appearance</label><select id="threads-layout" data-k="threads_layout"><option value="classic">Dark · anonymous</option><option value="light"${d.threads_layout === "light" ? " selected" : ""}>White · show usernames</option><option value="stacked"${d.threads_layout === "stacked" ? " selected" : ""}>White · pinned post and reply</option></select></div>` : ""}
     ${threads ? '<p class="hint">Each card stays on screen while its narration is read. Long sections continue on the next card. Captions, hook and emoji are replaced by the Threads cards.</p>' : `<div class="field"><label>On-screen hook</label><input type="text" data-k="hook_text" value="${esc(d.hook_text)}" maxlength="48"></div>`}
     ${multi ? `<div class="grid2"><div class="field"><label>Speaker A</label><input type="text" data-cast="0" value="${esc((d.cast || [])[0] || "")}"></div>
       <div class="field"><label>Speaker B</label><input type="text" data-cast="1" value="${esc((d.cast || [])[1] || "")}"></div></div>` : ""}
@@ -615,7 +617,9 @@ function drawEditor() {
         <div class="field">
           <textarea data-i="${n}" data-s="narration" aria-label="Scene ${n + 1} narration">${esc(s.narration)}</textarea>
           ${threads ? `<div class="grid2"><div class="field"><label>Username</label><input data-i="${n}" data-thread="author" value="${esc((s.thread || {}).author || "")}" placeholder="threads_user"></div><div class="field"><label>Card type</label><select data-i="${n}" data-thread="kind"><option value="post"${((s.thread || {}).kind || (n ? "comment" : "post")) === "post" ? " selected" : ""}>Post section</option><option value="comment"${((s.thread || {}).kind || (n ? "comment" : "post")) === "comment" ? " selected" : ""}>Comment</option></select></div></div><div class="field"><label>Card text (optional, defaults to narration)</label><textarea data-i="${n}" data-thread="text" aria-label="Card ${n+1} text">${esc((s.thread || {}).text || "")}</textarea></div><div class="grid2">${["timestamp", "likes", "replies", "reposts", "shares"].map(key => `<div class="field"><label>${key}</label><input data-i="${n}" data-thread="${key}" value="${esc((s.thread || {})[key] ?? "")}"></div>`).join("")}</div>` : ""}
+          ${stacked && n && (s.thread || {}).kind !== "post" ? `<label><input type="checkbox" data-thread="reply_to_previous" data-i="${n}"${s.thread?.reply_to_previous === true ? " checked" : ""}> Pin previous card above this reply</label>` : ""}
           <div class="row">
+            ${stacked ? `<button class="btn ghost sm" type="button" data-act="speaker" data-i="${n}">Voice ${s.speaker === "B" ? "B" : "A"}</button>` : ""}
             ${multi ? `<button class="btn ghost sm" type="button" data-act="speaker" data-i="${n}" title="Switch speaker">A/B</button>` : ""}
             <input type="text" data-i="${n}" data-s="search_query" value="${esc(s.search_query)}" placeholder="footage search" aria-label="Footage search">
             <span class="tools">
@@ -635,14 +639,15 @@ function drawEditor() {
   box.oninput = e => {
     const el = e.target;
     if (el.dataset.k) d[el.dataset.k] = el.value;
-    else if (el.dataset.thread) { const scene = d.scenes[+el.dataset.i]; scene.thread = scene.thread || {}; scene.thread[el.dataset.thread] = el.value; }
+    else if (el.dataset.thread) { const scene = d.scenes[+el.dataset.i]; scene.thread = scene.thread || {}; scene.thread[el.dataset.thread] = el.type === "checkbox" ? el.checked : el.value; }
     else if (el.dataset.s) d.scenes[+el.dataset.i][el.dataset.s] = el.value;
     else if (el.dataset.cast) { d.cast = d.cast || ["", ""]; d.cast[+el.dataset.cast] = el.value; }
     else if (el.hasAttribute("data-tags")) d.hashtags = el.value.split(/\s+/).filter(Boolean);
     const t = d.scenes.reduce((n, s) => n + words(s.narration), 0);
     $("#wc").textContent = `${t} words · ~${Math.round(t / 2.6)}s`;
     saveDraft();
-    if (threads) scheduleThreadPreview();
+    if (el.dataset.k === "threads_layout" || el.dataset.thread === "kind") drawEditor();
+    else if (threads) scheduleThreadPreview();
   };
   box.onclick = e => {
     const b = e.target.closest("[data-act]");

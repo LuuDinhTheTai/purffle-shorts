@@ -389,7 +389,10 @@ class StudioServer:
         if s.background_video:
             out.append({"path": s.background_video, "name": Path(s.background_video).name + (
                 " (random)" if Path(s.background_video).expanduser().is_dir() else "")})
-        for root in [Path(s.background_video).expanduser(), Path(s.media_dir) / "backgrounds"]:
+        roots = [Path(s.media_dir) / "backgrounds"]
+        if s.background_video:
+            roots.insert(0, Path(s.background_video).expanduser())
+        for root in roots:
             if not root.is_dir():
                 continue
             for f in sorted(root.rglob("*")):
@@ -623,7 +626,7 @@ def _handler(app: StudioServer, bound_host: str, password: str | None = None):
                 from PIL import Image
 
                 from .script import script_from_data
-                from .threads import ThreadsScreen, resolve_threads_font
+                from .threads import resolve_threads_font, screen_for_layout, threads_grid
                 try:
                     settings = app.overrides(body)
                     raw = body.get("script")
@@ -635,10 +638,12 @@ def _handler(app: StudioServer, bound_host: str, password: str | None = None):
                     script = script_from_data(dict(raw, style="threads"), settings)
                     settings = replace(settings, language=script.language)
                     font = resolve_threads_font(settings)
-                    screen = ThreadsScreen(settings, font)
+                    screen = screen_for_layout(settings, font, script.threads_layout)
                     pages = screen.pages(script.scenes, script.cast)
                     index = max(0, min(len(pages)-1, int(body.get("page") or 0)))
-                    canvas = Image.new("RGBA", settings.resolution)
+                    canvas = (threads_grid(settings.resolution).convert("RGBA")
+                              if script.threads_layout == "stacked" and not settings.background_video
+                              else Image.new("RGBA", settings.resolution))
                     canvas.alpha_composite(screen.render(pages[index]), (screen.x, screen.y))
                     canvas.thumbnail((540, 640), Image.Resampling.LANCZOS)
                     buf = io.BytesIO()
